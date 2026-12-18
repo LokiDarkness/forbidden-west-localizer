@@ -378,7 +378,25 @@ static void PatchSubtitlesResource(RTTIRefObject *obj) {
             if (isUtf8) {
                 ok = ReplaceUtf8StringField(fieldAddr, kRecapVietnamese[i / 2], i == 0);
             } else if (isWide) {
-                ok = ReplaceWStringField(fieldAddr, kRecapVietnamese[i / 2], i == 0);
+            auto **ptrSlot = reinterpret_cast<uint8_t **>(fieldAddr);
+            uint8_t *oldBuf = *ptrSlot;
+            if (oldBuf) {
+                uint32_t oldCrc = *reinterpret_cast<const uint32_t *>(oldBuf + 4);
+                const wchar_t *wnew = kRecapVietnamese[i / 2];
+                const size_t wlen = wcslen(wnew);
+                const size_t allocSize = 16 + (wlen + 1) * sizeof(wchar_t);
+                auto *newBuf = static_cast<uint8_t *>(gMemAlloc(allocSize));
+                if (newBuf) {
+                    auto *hdr = reinterpret_cast<uint32_t *>(newBuf);
+                    hdr[0] = 0x40000000u;
+                    hdr[1] = oldCrc;
+                    hdr[2] = static_cast<uint32_t>(wlen);
+                    hdr[3] = static_cast<uint32_t>(wlen);
+                    memcpy(newBuf + 16, wnew, (wlen + 1) * sizeof(wchar_t));
+                    *ptrSlot = newBuf;
+                    ok = true;
+                }
+            }
             } else {
                 // Unknown atom name: try UTF-8 first, then UTF-16LE
                 ok = ReplaceUtf8StringField(fieldAddr, kRecapVietnamese[i / 2], i == 0);
