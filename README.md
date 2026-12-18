@@ -1,5 +1,6 @@
 # Localization mod for Horizon Forbidden West
 
+
 ## Installation
 
 1. Download the latest release from the [releases page](https://github.com/ShadelessFox/forbidden-west-localizer/releases/latest)
