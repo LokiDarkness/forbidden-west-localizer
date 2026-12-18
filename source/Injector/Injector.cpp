@@ -348,7 +348,7 @@ static void PatchSubtitlesResource(RTTIRefObject *obj) {
 
         SubLog("  lang[%u]: val=%u evCount=%u", li, langValue, evArray ? evArray->mCount : 0);
 
-        if (langValue != 0)
+        if (langValue != 1)
             continue;
 
         if (!evArray->mEntries || evArray->mCount < kRecapVietnamese.size() * 2) {
