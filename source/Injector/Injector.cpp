@@ -364,6 +364,17 @@ static void PatchSubtitlesResource(RTTIRefObject *obj) {
             uint8_t *evEntry = evArray->mEntries + i * eventElemSize;
             void *fieldAddr = evEntry + textLoc.mOffset;
             bool ok = false;
+            if (i == 0) {
+            auto *q = reinterpret_cast<const uint64_t *>(evEntry);
+            SubLog("  RAW ev[0] (+0)=%016llX (+8)=%016llX (+16)=%016llX",
+                   (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2]);
+            if (q[0]) {
+                auto *b = reinterpret_cast<const uint8_t *>(q[0]);
+                SubLog("  RAW *q[0] = %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                       b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                       b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+            }
+        }
             if (isUtf8) {
                 ok = ReplaceUtf8StringField(fieldAddr, kRecapVietnamese[i / 2], i == 0);
             } else if (isWide) {
