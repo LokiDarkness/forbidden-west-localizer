@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <fstream>
@@ -45,10 +46,42 @@ static void gMemFree(void *inPtr) {
     return Offsets::CallID<"gExportedMemFree", FreeFn>(inPtr);
 }
 
+// Pure Win32 logger (avoids STL crashes without an attached console)
+static void SubLog(const char *fmt, ...) {
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    const int n = std::vsnprintf(buf, sizeof(buf) - 2, fmt, args);
+    va_end(args);
+    if (n <= 0)
+        return;
+
+    size_t len = static_cast<size_t>(n);
+    if (len >= sizeof(buf) - 2)
+        len = sizeof(buf) - 2;
+    buf[len++] = '\r';
+    buf[len++] = '\n';
+
+    HANDLE hFile = CreateFileA(
+        "fwl_subtitles.log",
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(hFile, buf, static_cast<DWORD>(len), &written, nullptr);
+        CloseHandle(hFile);
+    }
+}
+
 // ============================================================================
 // Embedded Vietnamese recap subtitles for [65405:1] SubtitlesResource
 // ObjectUUID: 51d49d73-50b2-934f-b1ed-3f545a2268b0
 // English track has 50 events = 25 pairs (ShowInCensoredRegion: false/true)
+// Pure ASCII \uXXXX escapes so MSVC compiles exact UTF-16LE on any codepage.
 // ============================================================================
 static const GGUUID kRecapSubtitlesUUID = GGUUID::Parse("51d49d73-50b2-934f-b1ed-3f545a2268b0");
 
@@ -80,12 +113,11 @@ static constexpr std::array<const wchar_t *, 25> kRecapVietnamese = {
     L"Sylens: v\u00e0 c\u1ea3 c\u01a1 h\u1ed9i.",
 };
 
-struct WStringBuffer {
+struct DecimaStringHeader {
     uint32_t mRefCount;
     uint32_t mCrc;
     uint32_t mLength;
     uint32_t mCapacity;
-    wchar_t mData[];
 };
 
 struct RawArrayHeader {
@@ -94,97 +126,215 @@ struct RawArrayHeader {
     uint8_t *mEntries;
 };
 
-static const RTTIAttr *FindAttrRecursive(const RTTICompound *compound, std::string_view attrName) {
+struct AttrLocation {
+    const RTTIAttr *mAttr{nullptr};
+    uint32_t mOffset{0};
+};
+
+static AttrLocation FindAttrWithOffset(const RTTICompound *compound, std::string_view attrName, uint32_t baseOffset = 0) {
     if (!compound)
-        return nullptr;
+        return {};
 
     for (const auto &attr: compound->Attrs()) {
         if (attr.mName && attrName == attr.mName)
-            return &attr;
+            return {&attr, baseOffset + attr.mOffset};
     }
 
     for (const auto &base: compound->Bases()) {
-        if (const auto *found = FindAttrRecursive(base.mType, attrName))
+        auto found = FindAttrWithOffset(base.mType, attrName, baseOffset + base.mOffset);
+        if (found.mAttr)
             return found;
     }
 
-    return nullptr;
+    return {};
 }
 
-static bool VerifyWStringBufferLayout(const wchar_t *str) {
+static uint32_t ReadEnumValue(const uint8_t *addr, uint8_t enumSize) {
+    switch (enumSize) {
+        case 1: return *addr;
+        case 2: return *reinterpret_cast<const uint16_t *>(addr);
+        case 4: return *reinterpret_cast<const uint32_t *>(addr);
+        default: return *addr;
+    }
+}
+
+static bool TryReadHeaderW(const wchar_t *str, DecimaStringHeader &outHdr, size_t &outLen) {
     __try {
         if (!str)
             return false;
-        const auto *hdr = reinterpret_cast<const WStringBuffer *>(reinterpret_cast<uintptr_t>(str) - sizeof(WStringBuffer));
-        const size_t len = std::wcslen(str);
-        return hdr->mLength == static_cast<uint32_t>(len) && hdr->mCapacity >= hdr->mLength && hdr->mRefCount > 0;
+        outHdr = *reinterpret_cast<const DecimaStringHeader *>(reinterpret_cast<uintptr_t>(str) - sizeof(DecimaStringHeader));
+        outLen = std::wcslen(str);
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
 
-static void ReplaceWStringField(void *fieldAddr, const wchar_t *newText) {
+static bool TryReadHeaderA(const char *str, DecimaStringHeader &outHdr, size_t &outLen) {
+    __try {
+        if (!str)
+            return false;
+        outHdr = *reinterpret_cast<const DecimaStringHeader *>(reinterpret_cast<uintptr_t>(str) - sizeof(DecimaStringHeader));
+        outLen = std::strlen(str);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool ReplaceWStringField(void *fieldAddr, const wchar_t *newText, bool logFirst) {
     auto **slot = reinterpret_cast<const wchar_t **>(fieldAddr);
     const wchar_t *oldStr = *slot;
 
-    if (!VerifyWStringBufferLayout(oldStr))
-        return;
+    DecimaStringHeader hdr{};
+    size_t oldLen = 0;
+    if (!TryReadHeaderW(oldStr, hdr, oldLen)) {
+        if (logFirst)
+            SubLog("  [W] TryReadHeaderW failed (ptr=%p)", oldStr);
+        return false;
+    }
+
+    if (logFirst) {
+        SubLog("  [W] old ptr=%p len=%zu hdr(ref=%u crc=0x%X len=%u cap=%u)",
+               oldStr, oldLen, hdr.mRefCount, hdr.mCrc, hdr.mLength, hdr.mCapacity);
+    }
+
+    if (hdr.mLength != static_cast<uint32_t>(oldLen) || hdr.mCapacity < hdr.mLength || hdr.mRefCount == 0)
+        return false;
 
     const size_t len = std::wcslen(newText);
-    const size_t allocBytes = sizeof(WStringBuffer) + (len + 1) * sizeof(wchar_t);
-    auto *buf = static_cast<WStringBuffer *>(gMemAlloc(allocBytes));
-    if (!buf)
-        return;
+    const size_t allocBytes = sizeof(DecimaStringHeader) + (len + 1) * sizeof(wchar_t);
+    auto *raw = static_cast<uint8_t *>(gMemAlloc(allocBytes));
+    if (!raw)
+        return false;
 
-    // Immortal refcount prevents accidental double-free on group unload
-    buf->mRefCount = 0x40000000;
-    buf->mCrc = 0xFFFFFFFF;
-    buf->mLength = static_cast<uint32_t>(len);
-    buf->mCapacity = static_cast<uint32_t>(len);
-    std::wmemcpy(buf->mData, newText, len + 1);
+    auto *newHdr = reinterpret_cast<DecimaStringHeader *>(raw);
+    newHdr->mRefCount = 0x40000000;
+    newHdr->mCrc = 0xFFFFFFFF;
+    newHdr->mLength = static_cast<uint32_t>(len);
+    newHdr->mCapacity = static_cast<uint32_t>(len);
+    auto *data = reinterpret_cast<wchar_t *>(raw + sizeof(DecimaStringHeader));
+    std::wmemcpy(data, newText, len + 1);
 
-    *slot = buf->mData;
+    *slot = data;
+    return true;
+}
+
+static bool ReplaceUtf8StringField(void *fieldAddr, const wchar_t *newTextW, bool logFirst) {
+    auto **slot = reinterpret_cast<const char **>(fieldAddr);
+    const char *oldStr = *slot;
+
+    DecimaStringHeader hdr{};
+    size_t oldLen = 0;
+    if (!TryReadHeaderA(oldStr, hdr, oldLen)) {
+        if (logFirst)
+            SubLog("  [A] TryReadHeaderA failed (ptr=%p)", oldStr);
+        return false;
+    }
+
+    if (logFirst) {
+        SubLog("  [A] old ptr=%p len=%zu hdr(ref=%u crc=0x%X len=%u cap=%u) sample=%.40s",
+               oldStr, oldLen, hdr.mRefCount, hdr.mCrc, hdr.mLength, hdr.mCapacity, oldStr);
+    }
+
+    if (hdr.mLength != static_cast<uint32_t>(oldLen) || hdr.mCapacity < hdr.mLength || hdr.mRefCount == 0)
+        return false;
+
+    const int utf8Size = WideCharToMultiByte(CP_UTF8, 0, newTextW, -1, nullptr, 0, nullptr, nullptr);
+    if (utf8Size <= 1)
+        return false;
+    const size_t len = static_cast<size_t>(utf8Size - 1);
+    const size_t allocBytes = sizeof(DecimaStringHeader) + len + 1;
+    auto *raw = static_cast<uint8_t *>(gMemAlloc(allocBytes));
+    if (!raw)
+        return false;
+
+    auto *newHdr = reinterpret_cast<DecimaStringHeader *>(raw);
+    newHdr->mRefCount = 0x40000000;
+    newHdr->mCrc = 0xFFFFFFFF;
+    newHdr->mLength = static_cast<uint32_t>(len);
+    newHdr->mCapacity = static_cast<uint32_t>(len);
+    auto *data = reinterpret_cast<char *>(raw + sizeof(DecimaStringHeader));
+    WideCharToMultiByte(CP_UTF8, 0, newTextW, -1, data, utf8Size, nullptr, nullptr);
+
+    *slot = data;
+    return true;
 }
 
 static void PatchSubtitlesResource(RTTIRefObject *obj) {
-    if (!obj || !(obj->ObjectUUID == kRecapSubtitlesUUID))
+    if (!obj)
         return;
+
+    const bool isTarget = (obj->ObjectUUID == kRecapSubtitlesUUID);
+    if (!isTarget)
+        return;
+
+    SubLog("Matched SubtitlesResource 51d49d73-50b2-934f-b1ed-3f545a2268b0!");
 
     const auto *subCompound = obj->GetRTTI()->AsCompound();
-    if (!subCompound)
+    if (!subCompound) {
+        SubLog("  FAIL: subCompound null");
         return;
+    }
 
-    const auto *subEventsAttr = FindAttrRecursive(subCompound, "SubtitleEvents");
-    if (!subEventsAttr || !subEventsAttr->mType)
+    const auto subEventsLoc = FindAttrWithOffset(subCompound, "SubtitleEvents");
+    if (!subEventsLoc.mAttr || !subEventsLoc.mAttr->mType) {
+        SubLog("  FAIL: SubtitleEvents attr not found");
         return;
+    }
 
-    const auto *subEventsCont = subEventsAttr->mType->AsContainer();
-    if (!subEventsCont || !subEventsCont->mItemType)
+    const auto *subEventsCont = subEventsLoc.mAttr->mType->AsContainer();
+    if (!subEventsCont || !subEventsCont->mItemType) {
+        SubLog("  FAIL: SubtitleEvents not container");
         return;
+    }
 
     const auto *langCompound = subEventsCont->mItemType->AsCompound();
-    if (!langCompound)
+    if (!langCompound) {
+        SubLog("  FAIL: langCompound null");
         return;
+    }
 
-    const auto *langAttr = FindAttrRecursive(langCompound, "Language");
-    const auto *eventsAttr = FindAttrRecursive(langCompound, "Events");
-    if (!langAttr || !eventsAttr || !eventsAttr->mType)
+    const auto langLoc = FindAttrWithOffset(langCompound, "Language");
+    const auto eventsLoc = FindAttrWithOffset(langCompound, "Events");
+    if (!langLoc.mAttr || !eventsLoc.mAttr || !eventsLoc.mAttr->mType) {
+        SubLog("  FAIL: Language or Events attr not found");
         return;
+    }
 
-    const auto *eventsCont = eventsAttr->mType->AsContainer();
-    if (!eventsCont || !eventsCont->mItemType)
+    const auto *langEnum = langLoc.mAttr->mType->AsEnum();
+    const uint8_t enumSize = langEnum ? langEnum->mSize : 4;
+
+    const auto *eventsCont = eventsLoc.mAttr->mType->AsContainer();
+    if (!eventsCont || !eventsCont->mItemType) {
+        SubLog("  FAIL: Events not container");
         return;
+    }
 
     const auto *eventCompound = eventsCont->mItemType->AsCompound();
-    if (!eventCompound)
+    if (!eventCompound) {
+        SubLog("  FAIL: eventCompound null");
         return;
+    }
 
-    const auto *textAttr = FindAttrRecursive(eventCompound, "SubtitleText");
-    if (!textAttr)
+    const auto textLoc = FindAttrWithOffset(eventCompound, "SubtitleText");
+    if (!textLoc.mAttr || !textLoc.mAttr->mType) {
+        SubLog("  FAIL: SubtitleText attr not found");
         return;
+    }
+
+    const char *textTypeName = "(non-atom)";
+    if (const auto *atom = textLoc.mAttr->mType->AsAtom())
+        textTypeName = atom->mTypeName ? atom->mTypeName : "(null)";
+
+    SubLog("  subEventsOff=%u langOff=%u enumSize=%u eventsOff=%u textOff=%u textKind=%d textType=%s langSize=%u evSize=%u",
+           subEventsLoc.mOffset, langLoc.mOffset, enumSize, eventsLoc.mOffset, textLoc.mOffset,
+           static_cast<int>(textLoc.mAttr->mType->mKind), textTypeName,
+           langCompound->mSize, eventCompound->mSize);
 
     auto *basePtr = reinterpret_cast<uint8_t *>(obj);
-    auto *langArray = reinterpret_cast<RawArrayHeader *>(basePtr + subEventsAttr->mOffset);
+    auto *langArray = reinterpret_cast<RawArrayHeader *>(basePtr + subEventsLoc.mOffset);
+    SubLog("  langArray count=%u cap=%u entries=%p", langArray->mCount, langArray->mCapacity, langArray->mEntries);
     if (!langArray->mEntries || langArray->mCount == 0)
         return;
 
@@ -193,20 +343,41 @@ static void PatchSubtitlesResource(RTTIRefObject *obj) {
 
     for (uint32_t li = 0; li < langArray->mCount; ++li) {
         uint8_t *langEntry = langArray->mEntries + li * langElemSize;
-        const auto langValue = *reinterpret_cast<const uint32_t *>(langEntry + langAttr->mOffset);
+        const uint32_t langValue = ReadEnumValue(langEntry + langLoc.mOffset, enumSize);
+        auto *evArray = reinterpret_cast<RawArrayHeader *>(langEntry + eventsLoc.mOffset);
 
-        // ELanguage::English == 0 (first language slot in SubtitlesResource_65405_1.json)
+        SubLog("  lang[%u]: val=%u evCount=%u", li, langValue, evArray ? evArray->mCount : 0);
+
         if (langValue != 0)
             continue;
 
-        auto *evArray = reinterpret_cast<RawArrayHeader *>(langEntry + eventsAttr->mOffset);
-        if (!evArray->mEntries || evArray->mCount < kRecapVietnamese.size() * 2)
+        if (!evArray->mEntries || evArray->mCount < kRecapVietnamese.size() * 2) {
+            SubLog("  SKIP: evCount too small (%u)", evArray ? evArray->mCount : 0);
             continue;
+        }
 
+        const bool isWide = (std::strstr(textTypeName, "WString") != nullptr || std::strstr(textTypeName, "wchar") != nullptr);
+        const bool isUtf8 = (std::strcmp(textTypeName, "String") == 0);
+
+        size_t replaced = 0;
         for (size_t i = 0; i < kRecapVietnamese.size() * 2; ++i) {
             uint8_t *evEntry = evArray->mEntries + i * eventElemSize;
-            ReplaceWStringField(evEntry + textAttr->mOffset, kRecapVietnamese[i / 2]);
+            void *fieldAddr = evEntry + textLoc.mOffset;
+            bool ok = false;
+            if (isUtf8) {
+                ok = ReplaceUtf8StringField(fieldAddr, kRecapVietnamese[i / 2], i == 0);
+            } else if (isWide) {
+                ok = ReplaceWStringField(fieldAddr, kRecapVietnamese[i / 2], i == 0);
+            } else {
+                // Unknown atom name: try UTF-8 first, then UTF-16LE
+                ok = ReplaceUtf8StringField(fieldAddr, kRecapVietnamese[i / 2], i == 0);
+                if (!ok)
+                    ok = ReplaceWStringField(fieldAddr, kRecapVietnamese[i / 2], i == 0);
+            }
+            if (ok)
+                ++replaced;
         }
+        SubLog("  DONE: replaced %zu / %zu events", replaced, kRecapVietnamese.size() * 2);
         break;
     }
 }
